@@ -1,0 +1,85 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Stable Diffusion React API (S3, Lambda, API Gateway, external SageMaker endpoint)
+
+Parameters:
+  SageMakerEndpointName:
+    Type: String
+    Description: Name of an existing SageMaker endpoint. No endpoint is created by this template.
+  AllowedOrigin:
+    Type: String
+    Description: Exact Vercel frontend origin, for example https://project.vercel.app
+
+Resources:
+  GeneratedImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteGeneratedImages
+            Status: Enabled
+            ExpirationInDays: 7
+            Prefix: generated/
+
+  StableDiffusionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: python3.11
+      Handler: lambda_function.lambda_handler
+      CodeUri: backend/
+      MemorySize: 2048
+      Timeout: 300
+      Environment:
+        Variables:
+          AWS_SM_EP: !Ref SageMakerEndpointName
+          OUT_S3_BUCKET_NAME: !Ref GeneratedImagesBucket
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Sid: InvokeExistingEndpoint
+              Effect: Allow
+              Action: sagemaker:InvokeEndpoint
+              Resource:
+                Fn::Sub: arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${SageMakerEndpointName}
+            - Sid: ReadAndWriteGeneratedObjects
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource:
+                Fn::Sub: ${GeneratedImagesBucket.Arn}/generated/*
+      Events:
+        GenerateImage:
+          Type: Api
+          Properties:
+            Path: /stabled
+            Method: post
+            RestApiId: !Ref StableDiffusionApi
+
+  StableDiffusionApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: test
+      Cors:
+        AllowMethods: "'OPTIONS,POST'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: !Sub "'${AllowedOrigin}'"
+
+Outputs:
+  ApiUrl:
+    Description: Public API Gateway POST endpoint
+    Value:
+      Fn::Sub: https://${StableDiffusionApi}.execute-api.${AWS::Region}.amazonaws.com/test/stabled
+  BucketName:
+    Description: Private S3 bucket for generated images
+    Value: !Ref GeneratedImagesBucket
